@@ -81,5 +81,25 @@ class RoomShiftIntegrationTest {
         AdminOverviewView overview = service.getAdminOverview();
         assertTrue(overview.approvedChanges() >= 1);
         assertFalse(service.listAuditLogs().isEmpty());
+
+        // 7. Refresh token rotation & logout revocation
+        LoginResponse refreshed = service.refresh(new RefreshRequest(lecLogin.refreshToken()));
+        assertNotNull(refreshed.accessToken());
+        assertNotEquals(lecLogin.refreshToken(), refreshed.refreshToken());
+        service.logout("u-lec-1");
+        assertThrows(ApiException.class, () -> service.refresh(new RefreshRequest(refreshed.refreshToken())));
+
+        // 8. CSV Room Import Preview & Commit
+        CsvRoomImportPreviewResponse previewBad = service.previewRoomsCsv("code,campusId,building,floor,capacity\nA1.101,c-1,Tòa A1,Tầng 1,40");
+        assertEquals(1, previewBad.invalidRows()); // Duplicate A1.101
+
+        CsvRoomImportPreviewResponse previewGood = service.previewRoomsCsv("code,campusId,building,floor,capacity\nC1.401,c-1,Tòa C1,Tầng 4,55");
+        assertEquals(1, previewGood.validRows());
+        assertEquals(1, service.commitRoomsCsv("u-admin-1", "code,campusId,building,floor,capacity\nC1.401,c-1,Tòa C1,Tầng 4,55").importedCount());
+
+        // 9. Database-backed Analytics Overview
+        AnalyticsOverviewView analytics = service.getAnalyticsOverview();
+        assertTrue(analytics.totalRooms() >= 8);
+        assertTrue(analytics.approvedRequests() >= 1);
     }
 }

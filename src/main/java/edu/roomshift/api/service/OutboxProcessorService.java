@@ -10,6 +10,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 @Service
@@ -24,6 +25,7 @@ public class OutboxProcessorService {
     private final RoomRepository roomRepo;
     private final EnrollmentRepository enrollmentRepo;
     private final NotificationRepository notificationRepo;
+    private final SseNotificationBroker sseBroker;
 
     public OutboxProcessorService(
         OutboxRepository outboxRepo,
@@ -32,7 +34,8 @@ public class OutboxProcessorService {
         ClassRepository classRepo,
         RoomRepository roomRepo,
         EnrollmentRepository enrollmentRepo,
-        NotificationRepository notificationRepo
+        NotificationRepository notificationRepo,
+        SseNotificationBroker sseBroker
     ) {
         this.outboxRepo = outboxRepo;
         this.roomChangeRepo = roomChangeRepo;
@@ -41,6 +44,7 @@ public class OutboxProcessorService {
         this.roomRepo = roomRepo;
         this.enrollmentRepo = enrollmentRepo;
         this.notificationRepo = notificationRepo;
+        this.sseBroker = sseBroker;
     }
 
     @Scheduled(fixedDelay = 30000)
@@ -84,6 +88,12 @@ public class OutboxProcessorService {
                         n.setMessage(msg);
                         n.setCreatedAt(now);
                         notificationRepo.save(n);
+                        sseBroker.pushToUser(enr.getStudentId(), Map.of(
+                            "id", n.getId(),
+                            "sessionId", rc.getSessionId(),
+                            "title", title,
+                            "message", msg
+                        ));
                     }
                 }
                 obx.setStatus(OutboxStatus.SENT);
@@ -91,9 +101,11 @@ public class OutboxProcessorService {
                 outboxRepo.save(obx);
                 processed++;
             } catch (Exception ex) {
+                int nextAttempt = obx.getAttempts() + 1;
+                long backoffSec = 30L * (1L << Math.min(nextAttempt, 5));
                 obx.setStatus(OutboxStatus.FAILED);
-                obx.setAttempts(obx.getAttempts() + 1);
-                obx.setNextRetryAt(OffsetDateTime.now().plusMinutes(1));
+                obx.setAttempts(nextAttempt);
+                obx.setNextRetryAt(OffsetDateTime.now().plusSeconds(backoffSec));
                 obx.setLastError(ex.getMessage());
                 outboxRepo.save(obx);
             }

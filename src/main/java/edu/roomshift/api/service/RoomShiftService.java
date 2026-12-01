@@ -3,6 +3,7 @@ package edu.roomshift.api.service;
 import edu.roomshift.api.domain.*;
 import edu.roomshift.api.dto.Dtos.*;
 import edu.roomshift.api.repository.*;
+import edu.roomshift.api.security.AuthRateLimiter;
 import edu.roomshift.api.security.AuthenticatedUser;
 import edu.roomshift.api.security.JwtService;
 import org.springframework.http.HttpStatus;
@@ -10,12 +11,15 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.time.Duration;
+import java.time.LocalDate;
 import java.time.OffsetDateTime;
 import java.util.*;
 
 @Service
 public class RoomShiftService {
-
     private final UserRepository userRepo;
     private final CampusRepository campusRepo;
     private final RoomRepository roomRepo;
@@ -30,6 +34,11 @@ public class RoomShiftService {
     private final OutboxRepository outboxRepo;
     private final MapAssetRepository mapRepo;
     private final AuditLogRepository auditRepo;
+    private final SemesterRepository semesterRepo;
+    private final SubjectRepository subjectRepo;
+    private final RoomMaintenanceRepository maintenanceRepo;
+    private final RefreshTokenRepository refreshTokenRepo;
+    private final AuthRateLimiter rateLimiter;
     private final PasswordEncoder passwordEncoder;
     private final JwtService jwtService;
     private final OutboxProcessorService outboxProcessor;
@@ -49,6 +58,11 @@ public class RoomShiftService {
         OutboxRepository outboxRepo,
         MapAssetRepository mapRepo,
         AuditLogRepository auditRepo,
+        SemesterRepository semesterRepo,
+        SubjectRepository subjectRepo,
+        RoomMaintenanceRepository maintenanceRepo,
+        RefreshTokenRepository refreshTokenRepo,
+        AuthRateLimiter rateLimiter,
         PasswordEncoder passwordEncoder,
         JwtService jwtService,
         OutboxProcessorService outboxProcessor
@@ -67,6 +81,11 @@ public class RoomShiftService {
         this.outboxRepo = outboxRepo;
         this.mapRepo = mapRepo;
         this.auditRepo = auditRepo;
+        this.semesterRepo = semesterRepo;
+        this.subjectRepo = subjectRepo;
+        this.maintenanceRepo = maintenanceRepo;
+        this.refreshTokenRepo = refreshTokenRepo;
+        this.rateLimiter = rateLimiter;
         this.passwordEncoder = passwordEncoder;
         this.jwtService = jwtService;
         this.outboxProcessor = outboxProcessor;
@@ -74,6 +93,15 @@ public class RoomShiftService {
 
     private String uid(String prefix) {
         return prefix + "-" + UUID.randomUUID().toString().substring(0, 8);
+    }
+
+    private String sha256(String raw) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(raw.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest);
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     private void recordAudit(String actorId, String action, String targetType, String targetId, String details) {
@@ -101,25 +129,62 @@ public class RoomShiftService {
             .collect(java.util.stream.Collectors.joining(",")) + "]";
     }
 
+    @Transactional
     public LoginResponse login(LoginRequest req) {
-        UserEntity user = userRepo.findByEmailIgnoreCase(req.email().trim())
+        String emailKey = req.email().trim().toLowerCase();
+        if (!rateLimiter.allow(emailKey)) {
+            throw new ApiException(HttpStatus.TOO_MANY_REQUESTS, "Quá nhiều lần đăng nhập, vui lòng thử lại sau 1 phút", "RATE_LIMITED");
+        }
+        UserEntity user = userRepo.findByEmailIgnoreCase(emailKey)
             .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, "Email hoặc mật khẩu không đúng", "INVALID_CREDENTIALS"));
         if (!passwordEncoder.matches(req.password(), user.getPasswordHash())) {
             throw new ApiException(HttpStatus.UNAUTHORIZED, "Email hoặc mật khẩu không đúng", "INVALID_CREDENTIALS");
         }
         AuthenticatedUser authUser = new AuthenticatedUser(user.getId(), user.getName(), user.getEmail(), user.getRole());
-        String token = jwtService.generateToken(authUser);
+        String accessToken = jwtService.generateToken(authUser);
+        String rawRefresh = UUID.randomUUID() + "." + UUID.randomUUID();
+        refreshTokenRepo.save(new RefreshTokenEntity(
+            uid("rtk"), user.getId(), sha256(rawRefresh), OffsetDateTime.now().plusDays(7), false
+        ));
         recordAudit(user.getId(), "LOGIN", "USER", user.getId(), "Đăng nhập thành công");
-        return new LoginResponse(token, new UserDto(user.getId(), user.getName(), user.getEmail(), user.getRole()));
+        return new LoginResponse(accessToken, rawRefresh, new UserDto(user.getId(), user.getName(), user.getEmail(), user.getRole()));
+    }
+
+    @Transactional
+    public LoginResponse refresh(RefreshRequest req) {
+        RefreshTokenEntity existing = refreshTokenRepo.findByTokenHashAndRevokedFalse(sha256(req.refreshToken()))
+            .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, "Refresh token không hợp lệ", "INVALID_REFRESH_TOKEN"));
+        if (existing.getExpiresAt().isBefore(OffsetDateTime.now())) {
+            existing.setRevoked(true);
+            refreshTokenRepo.save(existing);
+            throw new ApiException(HttpStatus.UNAUTHORIZED, "Refresh token đã hết hạn", "EXPIRED_REFRESH_TOKEN");
+        }
+        existing.setRevoked(true);
+        refreshTokenRepo.save(existing);
+
+        UserEntity user = userRepo.findById(existing.getUserId()).orElseThrow();
+        AuthenticatedUser authUser = new AuthenticatedUser(user.getId(), user.getName(), user.getEmail(), user.getRole());
+        String newAccess = jwtService.generateToken(authUser);
+        String newRawRefresh = UUID.randomUUID() + "." + UUID.randomUUID();
+        refreshTokenRepo.save(new RefreshTokenEntity(
+            uid("rtk"), user.getId(), sha256(newRawRefresh), OffsetDateTime.now().plusDays(7), false
+        ));
+        return new LoginResponse(newAccess, newRawRefresh, new UserDto(user.getId(), user.getName(), user.getEmail(), user.getRole()));
+    }
+
+    @Transactional
+    public void logout(String userId) {
+        refreshTokenRepo.deleteByUserId(userId);
+        recordAudit(userId, "LOGOUT", "USER", userId, "Đăng xuất và thu hồi refresh token");
     }
 
     public List<SessionView> getLecturerSessions(String lecturerId) {
         return sessionRepo.findByLecturerIdOrderByStartTimeAsc(lecturerId).stream()
-            .map(s -> toSessionView(s, lecturerId))
+            .map(this::toSessionView)
             .toList();
     }
 
-    private SessionView toSessionView(SessionEntity s, String unused) {
+    private SessionView toSessionView(SessionEntity s) {
         ClassEntity cls = classRepo.findById(s.getClassId()).orElseThrow();
         UserEntity lec = userRepo.findById(s.getLecturerId()).orElseThrow();
         RoomEntity room = roomRepo.findById(s.getRoomId()).orElseThrow();
@@ -175,7 +240,7 @@ public class RoomShiftService {
 
     public List<ChangeRequestView> getLecturerRequests(String lecturerId) {
         return requestRepo.findByRequesterIdOrderByUpdatedAtDesc(lecturerId).stream()
-            .map(r -> toRequestView(r))
+            .map(this::toRequestView)
             .toList();
     }
 
@@ -278,16 +343,40 @@ public class RoomShiftService {
             if (sessionRepo.existsOverlappingSession(room.getId(), session.getId(), session.getStartTime(), session.getEndTime())) {
                 continue;
             }
+            if (maintenanceRepo.existsOverlappingMaintenance(room.getId(), session.getStartTime(), session.getEndTime())) {
+                continue;
+            }
             List<RoomFeatureEntity> feats = featureRepo.findByRoomId(room.getId());
             Set<String> codeSet = feats.stream().map(RoomFeatureEntity::getFeatureCode).collect(java.util.stream.Collectors.toSet());
             if (!codeSet.containsAll(requiredFeatures)) {
                 continue;
             }
+
+            // Deterministic Ranking Score
+            int score = 50;
+            List<String> reasons = new ArrayList<>();
+            reasons.add("Đủ sức chứa (" + room.getCapacity() + "/" + req.getStudentCount() + ")");
+            if (room.getBuilding().equals(currentRoom.getBuilding())) {
+                score += 30;
+                reasons.add("Cùng tòa nhà (+30)");
+            }
+            if (room.getFloor().equals(currentRoom.getFloor())) {
+                score += 10;
+                reasons.add("Cùng tầng (+10)");
+            }
+            int fitBonus = Math.max(0, 20 - (room.getCapacity() - req.getStudentCount()));
+            score += fitBonus;
+            if (fitBonus > 0) {
+                reasons.add("Tối ưu sức chứa (+" + fitBonus + ")");
+            }
+
             List<RoomFeatureView> featViews = feats.stream()
                 .map(f -> new RoomFeatureView(f.getFeatureCode(), f.getFeatureLabel()))
                 .toList();
-            result.add(new EligibleRoomView(room.getId(), room.getCode(), room.getBuilding(), room.getFloor(), room.getCapacity(), campus.getName(), room.isActive(), featViews));
+            result.add(new EligibleRoomView(room.getId(), room.getCode(), room.getBuilding(), room.getFloor(), room.getCapacity(), campus.getName(), room.isActive(), featViews, score, reasons));
         }
+
+        result.sort(Comparator.comparingInt(EligibleRoomView::score).reversed().thenComparing(EligibleRoomView::code));
         return result;
     }
 
@@ -299,7 +388,7 @@ public class RoomShiftService {
         if (req.getStatus() == RequestStatus.APPROVED) {
             RoomChangeEntity existing = roomChangeRepo.findByRequestId(requestId).orElse(null);
             if (existing != null && existing.getNewRoomId().equals(targetRoomId)) {
-                return toRequestView(req); // Idempotent
+                return toRequestView(req);
             }
             throw new ApiException(HttpStatus.CONFLICT, "Yêu cầu này đã được duyệt trước đó", "ALREADY_APPROVED");
         }
@@ -307,7 +396,6 @@ public class RoomShiftService {
             throw new ApiException(HttpStatus.CONFLICT, "Chỉ được duyệt yêu cầu ở trạng thái PENDING", "INVALID_STATUS");
         }
 
-        // Acquire pessimistic write lock on target room to serialize concurrent approvals
         RoomEntity targetRoom = roomRepo.findByIdForUpdate(targetRoomId)
             .orElseThrow(() -> new ApiException(HttpStatus.CONFLICT, "Phòng đích không tồn tại", "ROOM_NOT_FOUND"));
 
@@ -325,6 +413,9 @@ public class RoomShiftService {
         }
         if (targetRoom.getCapacity() < req.getStudentCount()) {
             throw new ApiException(HttpStatus.CONFLICT, "Phòng mới không đủ sức chứa", "INSUFFICIENT_CAPACITY");
+        }
+        if (maintenanceRepo.existsOverlappingMaintenance(targetRoomId, session.getStartTime(), session.getEndTime())) {
+            throw new ApiException(HttpStatus.CONFLICT, "Phòng đang có lịch bảo trì trong khung giờ này", "ROOM_MAINTENANCE");
         }
 
         List<String> requiredFeatures = parseFeatures(req.getRequiredFeaturesJson());
@@ -377,9 +468,7 @@ public class RoomShiftService {
         recordAudit(coordinatorId, "APPROVE_ROOM_CHANGE", "ROOM_CHANGE", rc.getId(),
             currentRoom.getCode() + " -> " + targetRoom.getCode());
 
-        // Trigger outbox dispatch after commit/flush in separate REQUIRES_NEW tx
         outboxProcessor.processPendingOutbox(false);
-
         return toRequestView(req);
     }
 
@@ -406,7 +495,7 @@ public class RoomShiftService {
             .toList();
         if (classIds.isEmpty()) return List.of();
         return sessionRepo.findByClassIdInOrderByStartTimeAsc(classIds).stream()
-            .map(s -> toSessionView(s, studentId))
+            .map(this::toSessionView)
             .toList();
     }
 
@@ -483,7 +572,7 @@ public class RoomShiftService {
             List<RoomFeatureView> feats = featureRepo.findByRoomId(room.getId()).stream()
                 .map(f -> new RoomFeatureView(f.getFeatureCode(), f.getFeatureLabel()))
                 .toList();
-            return new EligibleRoomView(room.getId(), room.getCode(), room.getBuilding(), room.getFloor(), room.getCapacity(), campus.getName(), room.isActive(), feats);
+            return new EligibleRoomView(room.getId(), room.getCode(), room.getBuilding(), room.getFloor(), room.getCapacity(), campus.getName(), room.isActive(), feats, 0, List.of());
         }).toList();
     }
 
@@ -498,14 +587,163 @@ public class RoomShiftService {
         List<RoomFeatureView> feats = featureRepo.findByRoomId(room.getId()).stream()
             .map(f -> new RoomFeatureView(f.getFeatureCode(), f.getFeatureLabel()))
             .toList();
-        return new EligibleRoomView(room.getId(), room.getCode(), room.getBuilding(), room.getFloor(), room.getCapacity(), campus.getName(), room.isActive(), feats);
+        return new EligibleRoomView(room.getId(), room.getCode(), room.getBuilding(), room.getFloor(), room.getCapacity(), campus.getName(), room.isActive(), feats, 0, List.of());
     }
 
-    public List<AuditLogEntity> listAuditLogs() {
-        return auditRepo.findTop100ByOrderByCreatedAtDesc();
+    @Transactional
+    public EligibleRoomView createRoom(String adminId, CreateRoomInput input) {
+        CampusEntity campus = campusRepo.findById(input.campusId())
+            .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Không tìm thấy cơ sở", "CAMPUS_NOT_FOUND"));
+        RoomEntity room = new RoomEntity(uid("r"), input.code().trim(), input.campusId(), input.building().trim(), input.floor().trim(), input.capacity(), true);
+        roomRepo.save(room);
+        if (input.features() != null) {
+            for (String code : input.features()) {
+                featureRepo.save(new RoomFeatureEntity(uid("rf"), room.getId(), code.trim().toUpperCase(), code.trim()));
+            }
+        }
+        recordAudit(adminId, "CREATE_ROOM", "ROOM", room.getId(), "Tạo phòng " + room.getCode());
+        return new EligibleRoomView(room.getId(), room.getCode(), room.getBuilding(), room.getFloor(), room.getCapacity(), campus.getName(), true, List.of(), 0, List.of());
     }
 
-    public List<CampusEntity> listCampuses() {
-        return campusRepo.findAll();
+    public List<SemesterEntity> listSemesters() { return semesterRepo.findAll(); }
+
+    @Transactional
+    public SemesterEntity createSemester(String adminId, CreateSemesterInput input) {
+        if (semesterRepo.existsByCode(input.code().trim())) {
+            throw new ApiException(HttpStatus.CONFLICT, "Mã học kỳ đã tồn tại", "DUPLICATE_SEMESTER");
+        }
+        SemesterEntity sem = semesterRepo.save(new SemesterEntity(
+            uid("sem"), input.code().trim(), input.name().trim(),
+            LocalDate.parse(input.startDate()), LocalDate.parse(input.endDate()), true
+        ));
+        recordAudit(adminId, "CREATE_SEMESTER", "SEMESTER", sem.getId(), sem.getCode());
+        return sem;
     }
+
+    public List<SubjectEntity> listSubjects() { return subjectRepo.findAll(); }
+
+    @Transactional
+    public SubjectEntity createSubject(String adminId, CreateSubjectInput input) {
+        if (subjectRepo.existsByCode(input.code().trim())) {
+            throw new ApiException(HttpStatus.CONFLICT, "Mã môn học đã tồn tại", "DUPLICATE_SUBJECT");
+        }
+        SubjectEntity sub = subjectRepo.save(new SubjectEntity(uid("sub"), input.code().trim(), input.name().trim(), input.credits()));
+        recordAudit(adminId, "CREATE_SUBJECT", "SUBJECT", sub.getId(), sub.getCode());
+        return sub;
+    }
+
+    public List<RoomMaintenanceEntity> listMaintenance() { return maintenanceRepo.findAllByOrderByStartTimeDesc(); }
+
+    @Transactional
+    public RoomMaintenanceEntity createMaintenance(String adminId, CreateMaintenanceInput input) {
+        OffsetDateTime start = OffsetDateTime.parse(input.startTime());
+        OffsetDateTime end = OffsetDateTime.parse(input.endTime());
+        if (!end.isAfter(start)) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Thời gian kết thúc phải sau thời gian bắt đầu", "INVALID_TIME_RANGE");
+        }
+        RoomMaintenanceEntity m = maintenanceRepo.save(new RoomMaintenanceEntity(
+            uid("mnt"), input.roomId(), input.reason().trim(), start, end, adminId, OffsetDateTime.now()
+        ));
+        recordAudit(adminId, "CREATE_MAINTENANCE", "ROOM_MAINTENANCE", m.getId(), "Bảo trì phòng " + input.roomId());
+        return m;
+    }
+
+    public CsvRoomImportPreviewResponse previewRoomsCsv(String csvContent) {
+        String[] lines = csvContent.split("\\r?\\n");
+        List<CsvRoomRowPreview> rows = new ArrayList<>();
+        Set<String> seenCodes = new HashSet<>();
+        roomRepo.findAll().forEach(r -> seenCodes.add(r.getCode().toUpperCase()));
+
+        int validCount = 0;
+        int rowNum = 0;
+        for (String line : lines) {
+            if (line.isBlank()) continue;
+            rowNum++;
+            if (rowNum == 1 && line.toLowerCase().contains("code") && line.toLowerCase().contains("capacity")) {
+                continue; // skip header
+            }
+            String[] cols = line.split(",");
+            if (cols.length < 5) {
+                rows.add(new CsvRoomRowPreview(rowNum, "", "", "", "", 0, false, "Thiếu cột (cần: code,campusId,building,floor,capacity)"));
+                continue;
+            }
+            String code = cols[0].trim();
+            String campusId = cols[1].trim();
+            String building = cols[2].trim();
+            String floor = cols[3].trim();
+            int cap = 0;
+            String err = null;
+            try {
+                cap = Integer.parseInt(cols[4].trim());
+                if (cap <= 0) err = "Sức chứa phải > 0";
+            } catch (NumberFormatException e) {
+                err = "Sức chứa không phải số nguyên";
+            }
+            if (err == null && code.isBlank()) err = "Mã phòng trống";
+            if (err == null && !campusRepo.existsById(campusId)) err = "Cơ sở không tồn tại: " + campusId;
+            if (err == null && !seenCodes.add(code.toUpperCase())) err = "Trùng mã phòng: " + code;
+
+            boolean valid = (err == null);
+            if (valid) validCount++;
+            rows.add(new CsvRoomRowPreview(rowNum, code, campusId, building, floor, cap, valid, err));
+        }
+        return new CsvRoomImportPreviewResponse(rows.size(), validCount, rows.size() - validCount, rows);
+    }
+
+    @Transactional
+    public CsvRoomImportCommitResponse commitRoomsCsv(String adminId, String csvContent) {
+        CsvRoomImportPreviewResponse preview = previewRoomsCsv(csvContent);
+        if (preview.invalidRows() > 0) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "CSV còn " + preview.invalidRows() + " dòng lỗi, không thể import", "CSV_VALIDATION_FAILED");
+        }
+        for (CsvRoomRowPreview row : preview.rows()) {
+            roomRepo.save(new RoomEntity(uid("r"), row.code(), row.campusId(), row.building(), row.floor(), row.capacity(), true));
+        }
+        recordAudit(adminId, "IMPORT_ROOMS_CSV", "ROOM", "BATCH", "Imported " + preview.validRows() + " rooms");
+        return new CsvRoomImportCommitResponse(preview.validRows());
+    }
+
+    public AnalyticsOverviewView getAnalyticsOverview() {
+        List<RoomEntity> rooms = roomRepo.findAll();
+        List<SessionEntity> sessions = sessionRepo.findAll();
+        List<ChangeRequestEntity> requests = requestRepo.findAll();
+        List<OutboxEntity> outboxes = outboxRepo.findAll();
+        List<CampusEntity> campuses = campusRepo.findAll();
+
+        long activeRooms = rooms.stream().filter(RoomEntity::isActive).count();
+        long busyRooms = sessions.stream().map(SessionEntity::getRoomId).distinct().count();
+        double utilization = activeRooms == 0 ? 0.0 : Math.round((busyRooms * 1000.0 / activeRooms)) / 10.0;
+
+        long pending = requests.stream().filter(r -> r.getStatus() == RequestStatus.PENDING).count();
+        long approved = requests.stream().filter(r -> r.getStatus() == RequestStatus.APPROVED).count();
+        long needsRev = requests.stream().filter(r -> r.getStatus() == RequestStatus.NEEDS_REVISION).count();
+
+        double avgMinutes = requests.stream()
+            .filter(r -> r.getStatus() == RequestStatus.APPROVED)
+            .mapToLong(r -> Math.max(1, Duration.between(r.getCreatedAt(), r.getUpdatedAt()).toMinutes()))
+            .average()
+            .orElse(0.0);
+
+        long obSent = outboxes.stream().filter(o -> o.getStatus() == OutboxStatus.SENT).count();
+        long obPending = outboxes.stream().filter(o -> o.getStatus() == OutboxStatus.PENDING).count();
+        long obFailed = outboxes.stream().filter(o -> o.getStatus() == OutboxStatus.FAILED).count();
+
+        Map<String, String> roomCampusMap = new HashMap<>();
+        rooms.forEach(r -> roomCampusMap.put(r.getId(), r.getCampusId()));
+
+        List<CampusUtilizationView> campusStats = campuses.stream().map(c -> {
+            long rCount = rooms.stream().filter(r -> r.getCampusId().equals(c.getId())).count();
+            long sCount = sessions.stream().filter(s -> c.getId().equals(roomCampusMap.get(s.getRoomId()))).count();
+            return new CampusUtilizationView(c.getId(), c.getName(), rCount, sCount);
+        }).toList();
+
+        return new AnalyticsOverviewView(
+            rooms.size(), activeRooms, sessions.size(), utilization,
+            requests.size(), pending, approved, needsRev,
+            Math.round(avgMinutes * 10.0) / 10.0, obSent, obPending, obFailed, campusStats
+        );
+    }
+
+    public List<AuditLogEntity> listAuditLogs() { return auditRepo.findTop100ByOrderByCreatedAtDesc(); }
+    public List<CampusEntity> listCampuses() { return campusRepo.findAll(); }
 }
