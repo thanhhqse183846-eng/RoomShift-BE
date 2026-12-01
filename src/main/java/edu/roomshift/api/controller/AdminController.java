@@ -41,6 +41,66 @@ public class AdminController {
         return service.toggleRoomStatus(user.id(), id, input.active());
     }
 
+    @PostMapping("/rooms")
+    public EligibleRoomView createRoom(
+        @AuthenticationPrincipal AuthenticatedUser user,
+        @jakarta.validation.Valid @RequestBody CreateRoomInput input
+    ) {
+        return service.createRoom(user.id(), input);
+    }
+
+    @GetMapping("/semesters")
+    public List<edu.roomshift.api.domain.SemesterEntity> semesters() {
+        return service.listSemesters();
+    }
+
+    @PostMapping("/semesters")
+    public edu.roomshift.api.domain.SemesterEntity createSemester(
+        @AuthenticationPrincipal AuthenticatedUser user,
+        @jakarta.validation.Valid @RequestBody CreateSemesterInput input
+    ) {
+        return service.createSemester(user.id(), input);
+    }
+
+    @GetMapping("/subjects")
+    public List<edu.roomshift.api.domain.SubjectEntity> subjects() {
+        return service.listSubjects();
+    }
+
+    @PostMapping("/subjects")
+    public edu.roomshift.api.domain.SubjectEntity createSubject(
+        @AuthenticationPrincipal AuthenticatedUser user,
+        @jakarta.validation.Valid @RequestBody CreateSubjectInput input
+    ) {
+        return service.createSubject(user.id(), input);
+    }
+
+    @GetMapping("/maintenance")
+    public List<edu.roomshift.api.domain.RoomMaintenanceEntity> maintenance() {
+        return service.listMaintenance();
+    }
+
+    @PostMapping("/maintenance")
+    public edu.roomshift.api.domain.RoomMaintenanceEntity createMaintenance(
+        @AuthenticationPrincipal AuthenticatedUser user,
+        @jakarta.validation.Valid @RequestBody CreateMaintenanceInput input
+    ) {
+        return service.createMaintenance(user.id(), input);
+    }
+
+    @PostMapping("/import/rooms/preview")
+    public CsvRoomImportPreviewResponse previewImport(@jakarta.validation.Valid @RequestBody CsvImportRequest input) {
+        return service.previewRoomsCsv(input.csvContent());
+    }
+
+    @PostMapping("/import/rooms/commit")
+    public CsvRoomImportCommitResponse commitImport(
+        @AuthenticationPrincipal AuthenticatedUser user,
+        @jakarta.validation.Valid @RequestBody CsvImportRequest input
+    ) {
+        return service.commitRoomsCsv(user.id(), input.csvContent());
+    }
+
     @GetMapping("/audit-logs")
     public List<AuditLogEntity> auditLogs() {
         return service.listAuditLogs();

@@ -24,6 +24,16 @@ public class AuthController {
         return service.login(input);
     }
 
+    @PostMapping("/auth/refresh")
+    public LoginResponse refresh(@Valid @RequestBody RefreshRequest input) {
+        return service.refresh(input);
+    }
+
+    @PostMapping("/auth/logout")
+    public void logout(@AuthenticationPrincipal AuthenticatedUser user) {
+        service.logout(user.id());
+    }
+
     @GetMapping("/auth/me")
     public UserDto me(@AuthenticationPrincipal AuthenticatedUser user) {
         return new UserDto(user.id(), user.name(), user.email(), user.role());

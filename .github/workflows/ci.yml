@@ -16,5 +16,6 @@ jobs:
           java-version: "21"
           distribution: "temurin"
           cache: "maven"
+      - run: chmod +x mvnw
       - run: ./mvnw test -B
       - run: ./mvnw package -DskipTests -B
