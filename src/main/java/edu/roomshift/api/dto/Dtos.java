@@ -45,10 +45,10 @@ public final class Dtos {
         int capacity, String campusId, String campusName,
         OffsetDateTime startTime, OffsetDateTime endTime,
         String openRequestId, RequestStatus openRequestStatus,
-        long changeCount, String lastOldRoomCode
+        long changeCount, String lastOldRoomCode, OffsetDateTime requestDeadline
     ) {}
 
-    public record RequestEventView(String id, String actorName, Role actorRole, String action, String comment, OffsetDateTime createdAt) {}
+    public record RequestEventView(String id, String actorName, Role actorRole, String action, String comment, OffsetDateTime createdAt, String fromStatus, String toStatus) {}
     public record RoomChangeView(String id, String oldRoomCode, String newRoomCode, OffsetDateTime appliedAt) {}
 
     public record ChangeRequestView(
@@ -57,7 +57,8 @@ public final class Dtos {
         String currentRoomCode, OffsetDateTime startTime, OffsetDateTime endTime,
         String reason, int studentCount, List<String> requiredFeatures,
         RequestStatus status, OffsetDateTime createdAt, OffsetDateTime updatedAt,
-        List<RequestEventView> events, RoomChangeView roomChange
+        List<RequestEventView> events, RoomChangeView roomChange,
+        String claimedBy, String claimedByName, OffsetDateTime claimedAt
     ) {}
 
     public record RoomFeatureView(String code, String label) {}
@@ -83,7 +84,7 @@ public final class Dtos {
         List<CampusUtilizationView> campusStats
     ) {}
 
-    public record NotificationView(String id, String roomChangeId, String sessionId, String title, String message, OffsetDateTime createdAt, OffsetDateTime readAt) {}
+    public record NotificationView(String id, String roomChangeId, String sessionId, String title, String message, OffsetDateTime createdAt, OffsetDateTime readAt, String requestId) {}
     public record MapAssetView(String svgOrImageUrl, String directionsText) {}
     public record StudentSessionDetailView(
         String id, String classCode, String className, String lecturerName,

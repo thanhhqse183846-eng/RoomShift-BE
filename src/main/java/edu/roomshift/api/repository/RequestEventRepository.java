@@ -5,5 +5,6 @@ import org.springframework.data.jpa.repository.JpaRepository;
 import java.util.List;
 
 public interface RequestEventRepository extends JpaRepository<RequestEventEntity, String> {
-    List<RequestEventEntity> findByRequestIdOrderByCreatedAtAsc(String requestId);
+    List<RequestEventEntity> findByRequestIdOrderByEventSequenceAscCreatedAtAscIdAsc(String requestId);
+    long countByRequestId(String requestId);
 }

@@ -25,6 +25,10 @@ public class ChangeRequestEntity {
     private OffsetDateTime createdAt;
     @Column(name = "updated_at", nullable = false)
     private OffsetDateTime updatedAt;
+    @Column(name = "claimed_by")
+    private String claimedBy;
+    @Column(name = "claimed_at")
+    private OffsetDateTime claimedAt;
     @Version
     private long version = 1L;
 
@@ -49,4 +53,8 @@ public class ChangeRequestEntity {
     public OffsetDateTime getUpdatedAt() { return updatedAt; }
     public void setUpdatedAt(OffsetDateTime updatedAt) { this.updatedAt = updatedAt; }
     public long getVersion() { return version; }
+    public String getClaimedBy() { return claimedBy; }
+    public void setClaimedBy(String claimedBy) { this.claimedBy = claimedBy; }
+    public OffsetDateTime getClaimedAt() { return claimedAt; }
+    public void setClaimedAt(OffsetDateTime claimedAt) { this.claimedAt = claimedAt; }
 }

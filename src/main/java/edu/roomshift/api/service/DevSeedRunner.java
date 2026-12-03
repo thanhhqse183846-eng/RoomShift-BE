@@ -10,6 +10,8 @@ import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.OffsetDateTime;
+import java.time.Clock;
+import java.time.ZoneOffset;
 
 @Component
 @Profile({"dev", "test"})
@@ -23,6 +25,7 @@ public class DevSeedRunner implements ApplicationRunner {
     private final SessionRepository sessionRepo;
     private final MapAssetRepository mapRepo;
     private final PasswordEncoder passwordEncoder;
+    private final Clock clock;
 
     public DevSeedRunner(
         UserRepository userRepo,
@@ -33,7 +36,8 @@ public class DevSeedRunner implements ApplicationRunner {
         EnrollmentRepository enrollmentRepo,
         SessionRepository sessionRepo,
         MapAssetRepository mapRepo,
-        PasswordEncoder passwordEncoder
+        PasswordEncoder passwordEncoder,
+        Clock clock
     ) {
         this.userRepo = userRepo;
         this.campusRepo = campusRepo;
@@ -44,6 +48,7 @@ public class DevSeedRunner implements ApplicationRunner {
         this.sessionRepo = sessionRepo;
         this.mapRepo = mapRepo;
         this.passwordEncoder = passwordEncoder;
+        this.clock = clock;
     }
 
     @Override
@@ -92,14 +97,15 @@ public class DevSeedRunner implements ApplicationRunner {
         enrollmentRepo.save(new EnrollmentEntity("enr-2", "cls-1", "u-stu-2"));
         enrollmentRepo.save(new EnrollmentEntity("enr-3", "cls-2", "u-stu-3"));
 
-        sessionRepo.save(new SessionEntity("ses-1", "cls-1", "u-lec-1", "r-101",
-            OffsetDateTime.parse("2026-12-02T07:30:00+07:00"), OffsetDateTime.parse("2026-12-02T09:30:00+07:00")));
+        OffsetDateTime firstStart = OffsetDateTime.now(clock).withOffsetSameInstant(ZoneOffset.ofHours(7))
+            .plusDays(2).withHour(7).withMinute(30).withSecond(0).withNano(0);
+        sessionRepo.save(new SessionEntity("ses-1", "cls-1", "u-lec-1", "r-101", firstStart, firstStart.plusHours(2)));
         sessionRepo.save(new SessionEntity("ses-2", "cls-2", "u-lec-2", "r-102",
-            OffsetDateTime.parse("2026-12-02T07:30:00+07:00"), OffsetDateTime.parse("2026-12-02T09:30:00+07:00")));
+            firstStart, firstStart.plusHours(2)));
         sessionRepo.save(new SessionEntity("ses-3", "cls-1", "u-lec-1", "r-201",
-            OffsetDateTime.parse("2026-12-02T09:30:00+07:00"), OffsetDateTime.parse("2026-12-02T11:30:00+07:00")));
+            firstStart.plusHours(2), firstStart.plusHours(4)));
         sessionRepo.save(new SessionEntity("ses-4", "cls-2", "u-lec-2", "r-202",
-            OffsetDateTime.parse("2026-12-02T08:00:00+07:00"), OffsetDateTime.parse("2026-12-02T10:00:00+07:00")));
+            firstStart.plusMinutes(30), firstStart.plusHours(2).plusMinutes(30)));
 
         mapRepo.save(new MapAssetEntity("map-1", "c-1", "Tòa A1", "Tầng 2", "/maps/a1-floor2.svg",
             "Từ cổng chính Cơ sở 1 đi thẳng 50m vào sảnh Tòa A1, lên Tầng 2 rẽ phải vào phòng A1.201."));
