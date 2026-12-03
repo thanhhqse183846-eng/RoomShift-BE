@@ -1,6 +1,7 @@
 package edu.roomshift.api.controller;
 
 import edu.roomshift.api.domain.Role;
+import edu.roomshift.api.domain.RequestStatus;
 import edu.roomshift.api.dto.Dtos.*;
 import edu.roomshift.api.security.AuthenticatedUser;
 import edu.roomshift.api.service.RoomShiftService;
@@ -26,13 +27,19 @@ public class LecturerController {
     }
 
     @GetMapping("/requests")
-    public List<ChangeRequestView> requests(@AuthenticationPrincipal AuthenticatedUser user) {
-        return service.getLecturerRequests(user.id());
+    public List<ChangeRequestView> requests(@AuthenticationPrincipal AuthenticatedUser user,
+        @RequestParam(required = false) RequestStatus status) {
+        return service.getLecturerRequests(user.id(), status);
     }
 
     @GetMapping("/requests/{id}")
     public ChangeRequestView detail(@AuthenticationPrincipal AuthenticatedUser user, @PathVariable String id) {
         return service.getRequestDetail(id, user.id(), Role.LECTURER);
+    }
+
+    @PostMapping("/requests/{id}/withdraw")
+    public ChangeRequestView withdraw(@AuthenticationPrincipal AuthenticatedUser user, @PathVariable String id) {
+        return service.withdrawRequest(user.id(), id);
     }
 
     @PostMapping("/requests")

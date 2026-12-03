@@ -33,7 +33,7 @@ public class SseNotificationBroker {
         for (SseEmitter emitter : list) {
             try {
                 emitter.send(SseEmitter.event().name("notification").data(payload));
-            } catch (IOException ex) {
+            } catch (IOException | IllegalStateException ex) {
                 remove(userId, emitter);
             }
         }

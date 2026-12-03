@@ -10,16 +10,27 @@ import org.springframework.http.HttpStatus;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.validation.annotation.Validated;
+import jakarta.validation.Valid;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Duration;
+import java.time.Clock;
+import java.time.ZoneId;
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
 import java.util.*;
 
 @Service
+@Validated
 public class RoomShiftService {
+    private final Clock clock;
+    private final long minimumLeadHours;
+    private final SseNotificationBroker notificationBroker;
     private final UserRepository userRepo;
     private final CampusRepository campusRepo;
     private final RoomRepository roomRepo;
@@ -65,7 +76,10 @@ public class RoomShiftService {
         AuthRateLimiter rateLimiter,
         PasswordEncoder passwordEncoder,
         JwtService jwtService,
-        OutboxProcessorService outboxProcessor
+        OutboxProcessorService outboxProcessor,
+        Clock clock,
+        @Value("${app.requests.minimum-lead-hours:12}") long minimumLeadHours,
+        SseNotificationBroker notificationBroker
     ) {
         this.userRepo = userRepo;
         this.campusRepo = campusRepo;
@@ -89,10 +103,14 @@ public class RoomShiftService {
         this.passwordEncoder = passwordEncoder;
         this.jwtService = jwtService;
         this.outboxProcessor = outboxProcessor;
+        if (minimumLeadHours < 0) throw new IllegalArgumentException("minimum-lead-hours must be non-negative");
+        this.minimumLeadHours = minimumLeadHours;
+        this.clock = clock;
+        this.notificationBroker = notificationBroker;
     }
 
     private String uid(String prefix) {
-        return prefix + "-" + UUID.randomUUID().toString().substring(0, 8);
+        return prefix + "-" + UUID.randomUUID();
     }
 
     private String sha256(String raw) {
@@ -190,7 +208,8 @@ public class RoomShiftService {
         RoomEntity room = roomRepo.findById(s.getRoomId()).orElseThrow();
         CampusEntity campus = campusRepo.findById(room.getCampusId()).orElseThrow();
         List<ChangeRequestEntity> reqs = requestRepo.findAllByOrderByCreatedAtAsc().stream()
-            .filter(r -> r.getSessionId().equals(s.getId()) && r.getStatus() != RequestStatus.APPROVED)
+            .filter(r -> r.getSessionId().equals(s.getId()) &&
+                (r.getStatus() == RequestStatus.PENDING || r.getStatus() == RequestStatus.NEEDS_REVISION))
             .toList();
         ChangeRequestEntity open = reqs.isEmpty() ? null : reqs.getFirst();
         List<RoomChangeEntity> changes = roomChangeRepo.findBySessionIdOrderByAppliedAtDesc(s.getId());
@@ -205,22 +224,25 @@ public class RoomShiftService {
             s.getStartTime(), s.getEndTime(),
             open != null ? open.getId() : null,
             open != null ? open.getStatus() : null,
-            changes.size(), lastOldCode
+            changes.size(), lastOldCode, s.getStartTime().minusHours(minimumLeadHours)
         );
     }
 
     @Transactional
-    public ChangeRequestView createChangeRequest(String lecturerId, CreateChangeRequestInput input) {
-        SessionEntity session = sessionRepo.findById(input.sessionId())
+    public ChangeRequestView createChangeRequest(String lecturerId, @Valid CreateChangeRequestInput input) {
+        SessionEntity session = sessionRepo.findByIdForUpdate(input.sessionId())
             .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Không tìm thấy buổi học", "SESSION_NOT_FOUND"));
         if (!session.getLecturerId().equals(lecturerId)) {
             throw new ApiException(HttpStatus.FORBIDDEN, "Bạn chỉ được tạo yêu cầu cho buổi học được phân công", "FORBIDDEN");
+        }
+        OffsetDateTime now = OffsetDateTime.now(clock);
+        if (!session.getStartTime().isAfter(now) || now.isAfter(session.getStartTime().minusHours(minimumLeadHours))) {
+            throw new ApiException(HttpStatus.CONFLICT, "Phải gửi yêu cầu ít nhất " + minimumLeadHours + " tiếng trước giờ học", "REQUEST_DEADLINE_PASSED");
         }
         if (requestRepo.existsBySessionIdAndStatusIn(session.getId(), List.of(RequestStatus.PENDING, RequestStatus.NEEDS_REVISION))) {
             throw new ApiException(HttpStatus.CONFLICT, "Buổi học này đã có yêu cầu đổi phòng đang mở", "DUPLICATE_OPEN_REQUEST");
         }
 
-        OffsetDateTime now = OffsetDateTime.now();
         ChangeRequestEntity req = new ChangeRequestEntity();
         req.setId(uid("req"));
         req.setSessionId(session.getId());
@@ -233,13 +255,19 @@ public class RoomShiftService {
         req.setUpdatedAt(now);
         requestRepo.save(req);
 
-        eventRepo.save(new RequestEventEntity(uid("evt"), req.getId(), lecturerId, "SUBMITTED", req.getReason(), now));
+        recordEvent(req, lecturerId, "SUBMITTED", req.getReason(), null, RequestStatus.PENDING, now);
+        notifyCoordinators(req, "Yêu cầu đổi phòng mới", "Giảng viên đã gửi yêu cầu đổi phòng.");
         recordAudit(lecturerId, "CREATE_REQUEST", "CHANGE_REQUEST", req.getId(), "Tạo yêu cầu cho buổi " + session.getId());
         return getRequestDetail(req.getId(), lecturerId, Role.LECTURER);
     }
 
     public List<ChangeRequestView> getLecturerRequests(String lecturerId) {
+        return getLecturerRequests(lecturerId, null);
+    }
+
+    public List<ChangeRequestView> getLecturerRequests(String lecturerId, RequestStatus status) {
         return requestRepo.findByRequesterIdOrderByUpdatedAtDesc(lecturerId).stream()
+            .filter(r -> status == null || r.getStatus() == status)
             .map(this::toRequestView)
             .toList();
     }
@@ -263,10 +291,10 @@ public class RoomShiftService {
         RoomEntity room = roomRepo.findById(s.getRoomId()).orElseThrow();
         CampusEntity campus = campusRepo.findById(room.getCampusId()).orElseThrow();
 
-        List<RequestEventView> events = eventRepo.findByRequestIdOrderByCreatedAtAsc(r.getId()).stream()
+        List<RequestEventView> events = eventRepo.findByRequestIdOrderByEventSequenceAscCreatedAtAscIdAsc(r.getId()).stream()
             .map(ev -> {
                 UserEntity actor = userRepo.findById(ev.getActorId()).orElseThrow();
-                return new RequestEventView(ev.getId(), actor.getName(), actor.getRole(), ev.getAction(), ev.getComment(), ev.getCreatedAt());
+                return new RequestEventView(ev.getId(), actor.getName(), actor.getRole(), ev.getAction(), ev.getComment(), ev.getCreatedAt(), ev.getFromStatus(), ev.getToStatus());
             })
             .toList();
 
@@ -285,13 +313,15 @@ public class RoomShiftService {
             room.getCode(), s.getStartTime(), s.getEndTime(),
             r.getReason(), r.getStudentCount(), parseFeatures(r.getRequiredFeaturesJson()),
             r.getStatus(), r.getCreatedAt(), r.getUpdatedAt(),
-            events, rcView
+            events, rcView, r.getClaimedBy(),
+            r.getClaimedBy() == null ? null : userRepo.findById(r.getClaimedBy()).map(UserEntity::getName).orElse(null),
+            r.getClaimedAt()
         );
     }
 
     @Transactional
-    public ChangeRequestView resubmitChangeRequest(String lecturerId, String requestId, ResubmitChangeRequestInput input) {
-        ChangeRequestEntity req = requestRepo.findById(requestId)
+    public ChangeRequestView resubmitChangeRequest(String lecturerId, String requestId, @Valid ResubmitChangeRequestInput input) {
+        ChangeRequestEntity req = requestRepo.findByIdForUpdate(requestId)
             .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Không tìm thấy yêu cầu", "REQUEST_NOT_FOUND"));
         if (!req.getRequesterId().equals(lecturerId)) {
             throw new ApiException(HttpStatus.FORBIDDEN, "Không có quyền chỉnh sửa yêu cầu này", "FORBIDDEN");
@@ -302,7 +332,8 @@ public class RoomShiftService {
         if (req.getStatus() != RequestStatus.NEEDS_REVISION) {
             throw new ApiException(HttpStatus.CONFLICT, "Chỉ được bổ sung khi ở trạng thái NEEDS_REVISION", "INVALID_STATUS");
         }
-        OffsetDateTime now = OffsetDateTime.now();
+        OffsetDateTime now = OffsetDateTime.now(clock);
+        ensureSessionNotStarted(req);
         req.setReason(input.reason().trim());
         req.setStudentCount(input.studentCount());
         req.setRequiredFeaturesJson(writeFeatures(input.requiredFeatures()));
@@ -310,18 +341,131 @@ public class RoomShiftService {
         req.setUpdatedAt(now);
         requestRepo.save(req);
 
-        eventRepo.save(new RequestEventEntity(uid("evt"), req.getId(), lecturerId, "RESUBMITTED", req.getReason(), now));
+        recordEvent(req, lecturerId, "RESUBMITTED", req.getReason(), RequestStatus.NEEDS_REVISION, RequestStatus.PENDING, now);
+        notifyCoordinators(req, "Yêu cầu đã được bổ sung", "Giảng viên đã bổ sung thông tin và gửi lại yêu cầu.");
         recordAudit(lecturerId, "RESUBMIT_REQUEST", "CHANGE_REQUEST", req.getId(), "Gửi lại yêu cầu sau bổ sung");
         return toRequestView(req);
     }
 
     public List<ChangeRequestView> listCoordinatorRequests(String date, String campusId, RequestStatus status) {
+        OffsetDateTime now = OffsetDateTime.now(clock);
         return requestRepo.findAllByOrderByCreatedAtAsc().stream()
             .map(this::toRequestView)
             .filter(v -> status == null || v.status() == status)
             .filter(v -> campusId == null || campusId.isBlank() || v.campusId().equals(campusId))
-            .filter(v -> date == null || date.isBlank() || v.startTime().toLocalDate().toString().equals(date))
+            .filter(v -> date == null || date.isBlank() || v.startTime().atZoneSameInstant(ZoneId.of("Asia/Bangkok")).toLocalDate().toString().equals(date))
+            .sorted(Comparator.comparing((ChangeRequestView v) -> !v.startTime().isAfter(now))
+                .thenComparing(ChangeRequestView::startTime).thenComparing(ChangeRequestView::id))
             .toList();
+    }
+
+    private ChangeRequestEntity lockedRequest(String id) {
+        return requestRepo.findByIdForUpdate(id)
+            .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Không tìm thấy yêu cầu", "REQUEST_NOT_FOUND"));
+    }
+
+    private void ensureOpen(ChangeRequestEntity request) {
+        if (request.getStatus() != RequestStatus.PENDING && request.getStatus() != RequestStatus.NEEDS_REVISION) {
+            throw new ApiException(HttpStatus.CONFLICT, "Yêu cầu không còn trong quá trình xử lý", "INVALID_STATUS");
+        }
+    }
+
+    private void ensureSessionNotStarted(ChangeRequestEntity request) {
+        SessionEntity session = sessionRepo.findById(request.getSessionId()).orElseThrow();
+        if (!session.getStartTime().isAfter(OffsetDateTime.now(clock))) {
+            throw new ApiException(HttpStatus.CONFLICT, "Buổi học đã bắt đầu", "SESSION_STARTED");
+        }
+    }
+
+    private void ensureClaimOwner(ChangeRequestEntity request, String coordinatorId) {
+        if (request.getClaimedBy() != null && !request.getClaimedBy().equals(coordinatorId)) {
+            throw new ApiException(HttpStatus.CONFLICT, "Yêu cầu đang được điều phối viên khác xử lý", "REQUEST_CLAIMED");
+        }
+    }
+
+    @Transactional
+    public ChangeRequestView claimRequest(String coordinatorId, String id) {
+        ChangeRequestEntity request = lockedRequest(id);
+        ensureOpen(request);
+        ensureSessionNotStarted(request);
+        ensureClaimOwner(request, coordinatorId);
+        if (request.getClaimedBy() == null) {
+            OffsetDateTime now = OffsetDateTime.now(clock);
+            request.setClaimedBy(coordinatorId);
+            request.setClaimedAt(now);
+            request.setUpdatedAt(now);
+            requestRepo.save(request);
+            recordEvent(request, coordinatorId, "CLAIMED", "Nhận xử lý yêu cầu", request.getStatus(), request.getStatus(), now);
+        }
+        return toRequestView(request);
+    }
+
+    @Transactional
+    public ChangeRequestView releaseRequest(String coordinatorId, String id) {
+        ChangeRequestEntity request = lockedRequest(id);
+        ensureOpen(request);
+        if (!coordinatorId.equals(request.getClaimedBy())) {
+            throw new ApiException(HttpStatus.CONFLICT, "Chỉ người đang nhận xử lý mới được trả lại", "NOT_CLAIM_OWNER");
+        }
+        OffsetDateTime now = OffsetDateTime.now(clock);
+        request.setClaimedBy(null);
+        request.setClaimedAt(null);
+        request.setUpdatedAt(now);
+        requestRepo.save(request);
+        recordEvent(request, coordinatorId, "RELEASED", "Trả lại yêu cầu để điều phối viên khác tiếp nhận", request.getStatus(), request.getStatus(), now);
+        return toRequestView(request);
+    }
+
+    @Transactional
+    public ChangeRequestView withdrawRequest(String lecturerId, String id) {
+        ChangeRequestEntity request = lockedRequest(id);
+        if (!request.getRequesterId().equals(lecturerId)) {
+            throw new ApiException(HttpStatus.FORBIDDEN, "Bạn chỉ được rút yêu cầu của mình", "FORBIDDEN");
+        }
+        ensureOpen(request);
+        RequestStatus previous = request.getStatus();
+        OffsetDateTime now = OffsetDateTime.now(clock);
+        request.setStatus(RequestStatus.CANCELLED);
+        request.setUpdatedAt(now);
+        requestRepo.save(request);
+        recordEvent(request, lecturerId, "CANCELLED", "Giảng viên rút yêu cầu", previous, RequestStatus.CANCELLED, now);
+        if (request.getClaimedBy() != null) {
+            notifyRequestUser(request, request.getClaimedBy(), "Yêu cầu đã được rút", "Giảng viên đã rút yêu cầu đang được bạn xử lý.");
+        }
+        recordAudit(lecturerId, "WITHDRAW_REQUEST", "CHANGE_REQUEST", id, "Giảng viên rút yêu cầu");
+        return toRequestView(request);
+    }
+
+    private void recordEvent(ChangeRequestEntity request, String actor, String action, String comment,
+                             RequestStatus from, RequestStatus to, OffsetDateTime now) {
+        RequestEventEntity event = new RequestEventEntity(uid("evt"), request.getId(), actor, action, comment, now);
+        event.setFromStatus(from == null ? null : from.name());
+        event.setToStatus(to == null ? null : to.name());
+        event.setEventSequence(eventRepo.countByRequestId(request.getId()) + 1);
+        eventRepo.save(event);
+    }
+
+    private void notifyCoordinators(ChangeRequestEntity request, String title, String message) {
+        if (request.getClaimedBy() != null) {
+            notifyRequestUser(request, request.getClaimedBy(), title, message);
+        } else {
+            userRepo.findByRole(Role.COORDINATOR).forEach(user -> notifyRequestUser(request, user.getId(), title, message));
+        }
+    }
+
+    private void notifyRequestUser(ChangeRequestEntity request, String userId, String title, String message) {
+        NotificationEntity notification = new NotificationEntity();
+        notification.setId(uid("ntf"));
+        notification.setUserId(userId);
+        notification.setRequestId(request.getId());
+        notification.setTitle(title);
+        notification.setMessage(message);
+        notification.setCreatedAt(OffsetDateTime.now(clock));
+        notificationRepo.save(notification);
+        NotificationView payload = toNotificationView(notification);
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override public void afterCommit() { notificationBroker.pushToUser(userId, payload); }
+        });
     }
 
     public List<EligibleRoomView> findEligibleRooms(String requestId) {
@@ -382,9 +526,10 @@ public class RoomShiftService {
 
     @Transactional
     public ChangeRequestView approveChangeRequest(String coordinatorId, String requestId, String targetRoomId) {
-        ChangeRequestEntity req = requestRepo.findById(requestId)
+        ChangeRequestEntity req = requestRepo.findByIdForUpdate(requestId)
             .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Không tìm thấy yêu cầu", "REQUEST_NOT_FOUND"));
 
+        ensureClaimOwner(req, coordinatorId);
         if (req.getStatus() == RequestStatus.APPROVED) {
             RoomChangeEntity existing = roomChangeRepo.findByRequestId(requestId).orElse(null);
             if (existing != null && existing.getNewRoomId().equals(targetRoomId)) {
@@ -395,6 +540,7 @@ public class RoomShiftService {
         if (req.getStatus() != RequestStatus.PENDING) {
             throw new ApiException(HttpStatus.CONFLICT, "Chỉ được duyệt yêu cầu ở trạng thái PENDING", "INVALID_STATUS");
         }
+        ensureSessionNotStarted(req);
 
         RoomEntity targetRoom = roomRepo.findByIdForUpdate(targetRoomId)
             .orElseThrow(() -> new ApiException(HttpStatus.CONFLICT, "Phòng đích không tồn tại", "ROOM_NOT_FOUND"));
@@ -432,7 +578,7 @@ public class RoomShiftService {
             throw new ApiException(HttpStatus.CONFLICT, "Phòng vừa được bố trí cho buổi học khác trùng giờ", "ROOM_CONFLICT");
         }
 
-        OffsetDateTime now = OffsetDateTime.now();
+        OffsetDateTime now = OffsetDateTime.now(clock);
         session.setRoomId(targetRoomId);
         sessionRepo.save(session);
 
@@ -452,10 +598,7 @@ public class RoomShiftService {
         req.setUpdatedAt(now);
         requestRepo.save(req);
 
-        eventRepo.save(new RequestEventEntity(
-            uid("evt"), req.getId(), coordinatorId, "APPROVED",
-            "Duyệt đổi từ " + currentRoom.getCode() + " sang " + targetRoom.getCode(), now
-        ));
+        recordEvent(req, coordinatorId, "APPROVED", "Duyệt đổi từ " + currentRoom.getCode() + " sang " + targetRoom.getCode(), RequestStatus.PENDING, RequestStatus.APPROVED, now);
 
         OutboxEntity obx = new OutboxEntity();
         obx.setId(uid("obx"));
@@ -474,17 +617,19 @@ public class RoomShiftService {
 
     @Transactional
     public ChangeRequestView requestRevision(String coordinatorId, String requestId, String comment) {
-        ChangeRequestEntity req = requestRepo.findById(requestId)
+        ChangeRequestEntity req = requestRepo.findByIdForUpdate(requestId)
             .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Không tìm thấy yêu cầu", "REQUEST_NOT_FOUND"));
+        ensureClaimOwner(req, coordinatorId);
         if (req.getStatus() != RequestStatus.PENDING) {
             throw new ApiException(HttpStatus.CONFLICT, "Chỉ được yêu cầu bổ sung khi trạng thái là PENDING", "INVALID_STATUS");
         }
-        OffsetDateTime now = OffsetDateTime.now();
+        OffsetDateTime now = OffsetDateTime.now(clock);
         req.setStatus(RequestStatus.NEEDS_REVISION);
         req.setUpdatedAt(now);
         requestRepo.save(req);
 
-        eventRepo.save(new RequestEventEntity(uid("evt"), req.getId(), coordinatorId, "REQUESTED_REVISION", comment.trim(), now));
+        recordEvent(req, coordinatorId, "REQUESTED_REVISION", comment.trim(), RequestStatus.PENDING, RequestStatus.NEEDS_REVISION, now);
+        notifyRequestUser(req, req.getRequesterId(), "Yêu cầu cần bổ sung", comment.trim());
         recordAudit(coordinatorId, "REQUEST_REVISION", "CHANGE_REQUEST", req.getId(), comment.trim());
         return toRequestView(req);
     }
@@ -533,11 +678,16 @@ public class RoomShiftService {
 
     public List<NotificationView> getStudentNotifications(String studentId) {
         return notificationRepo.findByUserIdOrderByCreatedAtDesc(studentId).stream()
-            .map(n -> {
-                RoomChangeEntity rc = roomChangeRepo.findById(n.getRoomChangeId()).orElseThrow();
-                return new NotificationView(n.getId(), n.getRoomChangeId(), rc.getSessionId(), n.getTitle(), n.getMessage(), n.getCreatedAt(), n.getReadAt());
-            })
+            .map(this::toNotificationView)
             .toList();
+    }
+
+    private NotificationView toNotificationView(NotificationEntity notification) {
+        String sessionId = notification.getRoomChangeId() != null
+            ? roomChangeRepo.findById(notification.getRoomChangeId()).orElseThrow().getSessionId()
+            : requestRepo.findById(notification.getRequestId()).orElseThrow().getSessionId();
+        return new NotificationView(notification.getId(), notification.getRoomChangeId(), sessionId,
+            notification.getTitle(), notification.getMessage(), notification.getCreatedAt(), notification.getReadAt(), notification.getRequestId());
     }
 
     @Transactional
@@ -551,8 +701,7 @@ public class RoomShiftService {
             n.setReadAt(OffsetDateTime.now());
             notificationRepo.save(n);
         }
-        RoomChangeEntity rc = roomChangeRepo.findById(n.getRoomChangeId()).orElseThrow();
-        return new NotificationView(n.getId(), n.getRoomChangeId(), rc.getSessionId(), n.getTitle(), n.getMessage(), n.getCreatedAt(), n.getReadAt());
+        return toNotificationView(n);
     }
 
     public AdminOverviewView getAdminOverview() {

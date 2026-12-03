@@ -2,6 +2,7 @@ package edu.roomshift.api.controller;
 
 import edu.roomshift.api.domain.RequestStatus;
 import edu.roomshift.api.domain.Role;
+import edu.roomshift.api.domain.CampusEntity;
 import edu.roomshift.api.dto.Dtos.*;
 import edu.roomshift.api.security.AuthenticatedUser;
 import edu.roomshift.api.service.RoomShiftService;
@@ -29,6 +30,11 @@ public class CoordinatorController {
         return service.listCoordinatorRequests(date, campusId, status);
     }
 
+    @GetMapping("/campuses")
+    public List<CampusEntity> campuses() {
+        return service.listCampuses();
+    }
+
     @GetMapping("/requests/{id}")
     public ChangeRequestView detail(@AuthenticationPrincipal AuthenticatedUser user, @PathVariable String id) {
         return service.getRequestDetail(id, user.id(), Role.COORDINATOR);
@@ -37,6 +43,16 @@ public class CoordinatorController {
     @GetMapping("/requests/{id}/eligible-rooms")
     public List<EligibleRoomView> eligibleRooms(@PathVariable String id) {
         return service.findEligibleRooms(id);
+    }
+
+    @PostMapping("/requests/{id}/claim")
+    public ChangeRequestView claim(@AuthenticationPrincipal AuthenticatedUser user, @PathVariable String id) {
+        return service.claimRequest(user.id(), id);
+    }
+
+    @PostMapping("/requests/{id}/release")
+    public ChangeRequestView release(@AuthenticationPrincipal AuthenticatedUser user, @PathVariable String id) {
+        return service.releaseRequest(user.id(), id);
     }
 
     @PostMapping("/requests/{id}/approve")

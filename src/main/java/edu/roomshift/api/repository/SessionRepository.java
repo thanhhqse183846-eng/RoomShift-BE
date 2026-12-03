@@ -6,8 +6,14 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import java.time.OffsetDateTime;
 import java.util.List;
+import java.util.Optional;
+import jakarta.persistence.LockModeType;
+import org.springframework.data.jpa.repository.Lock;
 
 public interface SessionRepository extends JpaRepository<SessionEntity, String> {
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("SELECT s FROM SessionEntity s WHERE s.id = :id")
+    Optional<SessionEntity> findByIdForUpdate(@Param("id") String id);
     List<SessionEntity> findByLecturerIdOrderByStartTimeAsc(String lecturerId);
     List<SessionEntity> findByClassIdInOrderByStartTimeAsc(List<String> classIds);
 
