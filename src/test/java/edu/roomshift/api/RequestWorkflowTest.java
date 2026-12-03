@@ -99,6 +99,7 @@ class RequestWorkflowTest {
 
     @Test void withdrawalIsOwnedStateCheckedAndNotifiesAssignedCoordinator() throws Exception {
         ChangeRequestView request = request();
+        assertEquals(403, call("lecturer1", "POST", "/coordinator/requests/" + request.id() + "/claim", "").statusCode());
         assertEquals(200, call("coordinator1", "POST", "/coordinator/requests/" + request.id() + "/claim", "").statusCode());
         long before = notifications.findByUserIdOrderByCreatedAtDesc("u-coord-1").size();
         assertEquals(403, call("lecturer2", "POST", "/lecturer/requests/" + request.id() + "/withdraw", "").statusCode());
@@ -130,6 +131,8 @@ class RequestWorkflowTest {
         ChangeRequestView request = request();
         assertEquals(200, call("coordinator1", "POST", "/coordinator/requests/" + request.id() + "/claim", "").statusCode());
         service.requestRevision("u-coord-1", request.id(), "Cần làm rõ thiết bị");
+        assertEquals(403, call("lecturer2", "PATCH", "/lecturer/requests/" + request.id(),
+            "{\"reason\":\"Không thuộc giảng viên này\",\"studentCount\":45,\"requiredFeatures\":[]}").statusCode());
         long before = notifications.findByUserIdOrderByCreatedAtDesc("u-coord-1").size();
         ChangeRequestView updated = service.resubmitChangeRequest("u-lec-1", request.id(),
             new ResubmitChangeRequestInput("Cần máy chiếu và âm thanh", 45, List.of("PROJECTOR", "AUDIO")));
