@@ -26,6 +26,7 @@ class RequestWorkflowTest {
     @Autowired ChangeRequestRepository requests;
     @Autowired NotificationRepository notifications;
     @Autowired RoomChangeRepository roomChanges;
+    @Autowired org.springframework.jdbc.core.JdbcTemplate jdbc;
     @Autowired Clock clock;
     @Value("${local.server.port}") int port;
     private final HttpClient client = HttpClient.newHttpClient();
@@ -55,6 +56,15 @@ class RequestWorkflowTest {
             service.createChangeRequest("u-lec-1", input(session(now.plusHours(12).minusSeconds(1)))));
         assertEquals("REQUEST_DEADLINE_PASSED", error.getCode());
         assertThrows(ApiException.class, () -> service.createChangeRequest("u-lec-1", input(session(now.minusHours(1)))));
+    }
+
+    @Test void migratedStatusConstraintKeepsNotNullAndRejectsUnknownStates() {
+        ChangeRequestView request = request();
+        assertThrows(org.springframework.dao.DataIntegrityViolationException.class,
+            () -> jdbc.update("UPDATE change_requests SET status = NULL WHERE id = ?", request.id()));
+        assertThrows(org.springframework.dao.DataIntegrityViolationException.class,
+            () -> jdbc.update("UPDATE change_requests SET status = 'UNKNOWN_STATE' WHERE id = ?", request.id()));
+        assertEquals(RequestStatus.PENDING, requests.findById(request.id()).orElseThrow().getStatus());
     }
 
     @Test void concurrentCreationMakesOnlyOneOpenRequest() throws Exception {

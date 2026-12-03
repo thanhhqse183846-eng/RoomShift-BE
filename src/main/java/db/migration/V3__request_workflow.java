@@ -21,6 +21,7 @@ public class V3__request_workflow extends BaseJavaMigration {
               AND lower(tc.table_schema) = lower(?)
               AND tc.constraint_type = 'CHECK'
               AND lower(cc.check_clause) LIKE '%status%'
+              AND lower(cc.check_clause) LIKE '%pending%'
             """)) {
             query.setString(1, connection.getSchema());
             try (ResultSet result = query.executeQuery()) {
